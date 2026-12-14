@@ -8,6 +8,7 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const safeUrl = (u) => (/^https:\/\//i.test(u || '') ? u : '#');
 
 const INSTALLABLE = new Set(['python', 'wheel']);
+const CLOUD_URL = 'https://cloud.orcaslicer.com';
 const STAR = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.5 2.9 6.1 6.6.8-4.9 4.6 1.3 6.6L12 17.3l-5.9 3.3 1.3-6.6-4.9-4.6 6.6-.8L12 2.5Z"/></svg>';
 
 const state = {
@@ -356,8 +357,207 @@ function setView(view) {
   $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
   $('#view-browse').hidden = view !== 'browse';
   $('#view-installed').hidden = view !== 'installed';
+  $('#view-cloud').hidden = view !== 'cloud';
+  if (view === 'cloud') openCloud(); else stopCloudPoll();
   $$('[data-browse-only]').forEach((el) => (el.hidden = view !== 'browse'));
   if (view === 'installed') loadInstalled().then(renderInstalled);
+}
+
+// ---------------------------------------------------------------- Orca Cloud (optional) ----------
+// Nothing here runs until the Orca Cloud tab is opened, and Orca's servers are only contacted once
+// a sign-in button is pressed.
+
+const CLOUD_PROVIDERS = [['google', 'Google'], ['github', 'GitHub'], ['apple', 'Apple'], ['facebook', 'Facebook']];
+const cloud = { status: null, plugins: null, error: null, busy: false, poll: null, authUrl: null };
+
+function stopCloudPoll() {
+  clearInterval(cloud.poll);
+  cloud.poll = null;
+}
+
+async function refreshCloudStatus() {
+  cloud.status = await api('/api/cloud/status');
+  if (cloud.status.error) cloud.error = cloud.status.error;
+  if (!cloud.status.pending) stopCloudPoll();
+  return cloud.status;
+}
+
+async function loadCloudPlugins() {
+  cloud.busy = true;
+  renderCloud();
+  try {
+    cloud.plugins = (await api('/api/cloud/plugins')).plugins;
+    cloud.error = null;
+  } catch (err) {
+    cloud.error = err.message;
+    await refreshCloudStatus().catch(() => {}); // an expired sign-in shows the sign-in form again
+  } finally {
+    cloud.busy = false;
+    renderCloud();
+  }
+}
+
+async function openCloud() {
+  try {
+    await refreshCloudStatus();
+  } catch (err) {
+    cloud.error = err.message;
+  }
+  renderCloud();
+  if (cloud.status?.signedIn && !cloud.plugins) await loadCloudPlugins();
+  else if (cloud.status?.pending) pollCloud();
+}
+
+// While a browser sign-in is under way, wait for the server to say how it ended.
+function pollCloud() {
+  stopCloudPoll();
+  cloud.poll = setInterval(async () => {
+    const before = cloud.error;
+    const s = await refreshCloudStatus().catch(() => null);
+    if (!s) return;
+    if (s.pending) { if (cloud.error !== before) renderCloud(); return; }
+    if (s.signedIn) { toast('Signed in to Orca Cloud.', 'success'); await loadCloudPlugins(); } else renderCloud();
+  }, 1500);
+}
+
+function renderCloudSignIn() {
+  return `
+    <div class="cloud-card">
+      <h2>Orca Cloud <span class="pill">optional</span></h2>
+      <p class="muted">Some plugins are published only on Orca Cloud, which lists them to signed-in accounts. Sign in to install the plugins you have subscribed to there. Everything else in Pluginator works without an account.</p>
+      ${cloud.error ? `<div class="note danger">${esc(cloud.error)}</div>` : ''}
+      <div class="cloud-providers">
+        ${CLOUD_PROVIDERS.map(([id, label]) => `<button class="btn" data-oauth="${id}">Continue with ${label}</button>`).join('')}
+      </div>
+      <div class="cloud-or">or use your Orca Cloud e-mail</div>
+      <form id="cloud-login" class="cloud-form">
+        <input type="email" name="email" placeholder="E-mail" autocomplete="username" required>
+        <input type="password" name="password" placeholder="Password" autocomplete="current-password" required>
+        <button class="btn primary" type="submit">Sign in</button>
+      </form>
+      <p class="muted small">Pluginator contacts Orca Cloud only after you press one of these buttons. Your password is sent to Orca's sign-in server and is not saved. The sign-in is Pluginator's own and leaves OrcaSlicer's untouched; sign out here at any time to remove it.
+        No account? <a href="${CLOUD_URL}" target="_blank" rel="noopener">Create one on Orca Cloud</a>.</p>
+    </div>`;
+}
+
+function renderCloudPending() {
+  const label = CLOUD_PROVIDERS.find(([id]) => id === cloud.status.pending)?.[1] || 'your provider';
+  return `
+    <div class="cloud-card">
+      <h2>Finish signing in</h2>
+      <p><span class="spinner"></span> Complete the ${esc(label)} sign-in in the browser tab that just opened. This page updates by itself.</p>
+      ${cloud.error ? `<div class="note danger">${esc(cloud.error)} Press Cancel to start again.</div>` : ''}
+      <div class="cloud-actions">
+        ${cloud.authUrl ? `<a class="btn" href="${esc(cloud.authUrl)}" target="_blank" rel="noopener">Open the sign-in page again</a>` : ''}
+        <button class="btn" data-cloud="cancel">Cancel</button>
+      </div>
+    </div>`;
+}
+
+function renderCloudPlugins() {
+  const u = cloud.status.user || {};
+  const who = [u.name, u.email].filter(Boolean).join(' · ') || 'your account';
+  const list = cloud.plugins || [];
+  const rows = list.map((p) => {
+    const sub = [p.version && `v${esc(p.version)}`, p.author && `by ${esc(p.author)}`, ...p.types.map(esc), p.owned ? 'uploaded by you' : ''].filter(Boolean).join(' · ');
+    const same = p.installed && p.installed.version === p.version;
+    return `
+    <div class="irow">
+      <div class="irow-main">
+        <div class="irow-title">${esc(p.name)} ${p.installed ? `<span class="pill installed">Installed${p.installed.version ? ` v${esc(p.installed.version)}` : ''}</span>` : ''}</div>
+        <div class="irow-sub">${sub}</div>
+        ${p.changelog?.text ? `<div class="irow-sub" title="${esc(p.changelog.text)}">Latest change: ${esc(p.changelog.text)}</div>` : ''}
+      </div>
+      <div class="irow-actions">
+        ${p.url ? `<a class="btn" href="${esc(safeUrl(p.url))}" target="_blank" rel="noopener">View</a>` : ''}
+        <button class="btn primary" data-cloud-install="${esc(p.uuid)}">${!p.installed ? 'Install' : same ? 'Reinstall' : 'Update'}</button>
+      </div>
+    </div>`;
+  }).join('');
+  return `
+    <div class="installed-head">
+      <div>
+        <h2>Your Orca Cloud plugins</h2>
+        <p class="muted">Signed in as ${esc(who)}</p>
+      </div>
+      <div class="cloud-actions">
+        <button class="btn" data-cloud="refresh" ${cloud.busy ? 'disabled' : ''}>Refresh</button>
+        <a class="btn" href="${CLOUD_URL}" target="_blank" rel="noopener">Find plugins on Orca Cloud</a>
+        <button class="btn danger" data-cloud="signout">Sign out</button>
+      </div>
+    </div>
+    ${cloud.error ? `<div class="note danger" style="margin-bottom:10px">${esc(cloud.error)}</div>` : ''}
+    <div class="installed-list">${rows || `<div class="empty">${cloud.busy ? 'Loading your plugins…' : 'You have not subscribed to any plugins yet. Subscribe to one on Orca Cloud, then press Refresh.'}</div>`}</div>
+    <p class="muted small" style="margin-top:14px">Plugins are installed as local files, the same way as from the catalogue. If you also sign in inside OrcaSlicer, it keeps its own copy of each subscribed plugin, so use one or the other.</p>`;
+}
+
+function renderCloud() {
+  const s = cloud.status;
+  $('#cloud').innerHTML = !s ? `<div class="empty">${esc(cloud.error || 'Loading…')}</div>`
+    : s.signedIn ? renderCloudPlugins() : s.pending ? renderCloudPending() : renderCloudSignIn();
+}
+
+async function cloudOAuth(provider) {
+  // Opened inside the click so the browser does not block it; pointed at the provider afterwards.
+  const tab = window.open('', '_blank');
+  cloud.error = null;
+  $$('#cloud [data-oauth]').forEach((b) => (b.disabled = true));
+  try {
+    const { url } = await api('/api/cloud/oauth', { method: 'POST', body: { provider } });
+    cloud.authUrl = url;
+    if (tab) { tab.opener = null; tab.location = url; }
+    await refreshCloudStatus();
+    renderCloud();
+    pollCloud();
+  } catch (err) {
+    tab?.close();
+    cloud.error = err.message;
+    renderCloud();
+  }
+}
+
+async function cloudPasswordLogin(form) {
+  const btn = $('button[type=submit]', form);
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Signing in…';
+  try {
+    cloud.status = await api('/api/cloud/login', { method: 'POST', body: { email: form.email.value, password: form.password.value } });
+    cloud.error = null;
+    toast('Signed in to Orca Cloud.', 'success');
+    await loadCloudPlugins();
+  } catch (err) {
+    cloud.error = err.message;
+    renderCloud();
+  }
+}
+
+async function cloudInstall(uuid, btn) {
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Installing…';
+  try {
+    const r = await api(`/api/cloud/plugins/${encodeURIComponent(uuid)}/install`, { method: 'POST' });
+    toast(`${r.installed.name} installed. ${r.orcaRunning ? 'Restart OrcaSlicer to load it.' : 'It will load the next time OrcaSlicer starts.'}`, 'success');
+    if (r.dependencies?.length) toast(`OrcaSlicer will download its Python dependencies on first load: ${r.dependencies.join(', ')}`);
+    await loadInstalled();
+    await loadCloudPlugins();
+  } catch (err) {
+    toast(err.message, 'error');
+    renderCloud();
+  }
+}
+
+async function cloudAction(action) {
+  if (action === 'refresh') return loadCloudPlugins();
+  cloud.error = null;
+  cloud.authUrl = null;
+  stopCloudPoll();
+  try {
+    cloud.status = await api(action === 'signout' ? '/api/cloud/logout' : '/api/cloud/cancel', { method: 'POST' });
+    if (action === 'signout') { cloud.plugins = null; toast('Signed out of Orca Cloud.'); }
+  } catch (err) {
+    cloud.error = err.message;
+  }
+  renderCloud();
 }
 
 // ---------------------------------------------------------------- settings ----------
@@ -418,6 +618,16 @@ function wire() {
     if (o) openDrawer(o.dataset.open);
   });
   $('#open-plugins-folder').addEventListener('click', () => api('/api/open-folder', { method: 'POST', body: { which: 'plugins' } }).catch((err) => toast(err.message, 'error')));
+
+  $('#cloud').addEventListener('click', (e) => {
+    const oauth = e.target.closest('[data-oauth]');
+    if (oauth) return cloudOAuth(oauth.dataset.oauth);
+    const install = e.target.closest('[data-cloud-install]');
+    if (install) return cloudInstall(install.dataset.cloudInstall, install);
+    const action = e.target.closest('[data-cloud]');
+    if (action) cloudAction(action.dataset.cloud);
+  });
+  $('#cloud').addEventListener('submit', (e) => { e.preventDefault(); if (e.target.id === 'cloud-login') cloudPasswordLogin(e.target); });
 
   $('#open-settings').addEventListener('click', openSettings);
   $('#save-settings').addEventListener('click', async (e) => {

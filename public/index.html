@@ -37,6 +37,7 @@
       <nav class="tabs" role="tablist">
         <button class="tab active" data-view="browse" role="tab">Browse <span id="count-all" class="count"></span></button>
         <button class="tab" data-view="installed" role="tab">Installed <span id="count-installed" class="count"></span></button>
+        <button class="tab" data-view="cloud" role="tab">Orca Cloud <span class="count">optional</span></button>
       </nav>
 
       <div class="filter-block" data-browse-only>
@@ -79,6 +80,9 @@
           <button class="btn" id="open-plugins-folder">Open plugins folder</button>
         </div>
         <div id="installed-list" class="installed-list"></div>
+      </section>
+      <section id="view-cloud" hidden>
+        <div id="cloud"></div>
       </section>
     </main>
   </div>

@@ -6,11 +6,13 @@ import fs from 'node:fs/promises';
 import fss from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadCatalog, findPlugin, REGISTRY_REPO } from './lib/registry.js';
 import { resolvePlugin, fetchCandidate } from './lib/resolve.js';
 import { defaultDataDir, describeDataDir, isOrcaRunning, listInstalled, installPackage, uninstallFolder } from './lib/orca.js';
+import { createCloud, CLOUD_URL } from './lib/cloud.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(here, 'public');
@@ -24,6 +26,11 @@ const APP_DIR = process.platform === 'win32'
 const SETTINGS_FILE = path.join(APP_DIR, 'settings.json');
 const INSTALLS_FILE = path.join(APP_DIR, 'installs.json');
 const CACHE_DIR = path.join(APP_DIR, 'cache');
+
+// Optional Orca Cloud sign-in. Creating it does nothing; it only acts on the /api/cloud routes.
+const cloud = createCloud({ appDir: APP_DIR });
+const cloudRecordId = (uuid) => `cloud:${uuid.toLowerCase()}`;
+let cloudPlugins = new Map(); // uuid -> plugin, from the last listing
 
 // ---------------------------------------------------------------- state ----------
 
@@ -74,7 +81,9 @@ async function body(req) {
   const chunks = [];
   let size = 0;
   for await (const c of req) { size += c.length; if (size > 1e6) throw new Error('body too large'); chunks.push(c); }
-  return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+  if (!chunks.length) return {};
+  // Not the parser's own message: it quotes the input, which can be a sign-in form.
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw Object.assign(new Error('Invalid JSON body'), { status: 400 }); }
 }
 
 const routes = [];
@@ -131,6 +140,49 @@ route('POST', /^\/api\/installed\/([^/]+)\/uninstall$/, async (req, url, [, fold
   await uninstallFolder(dataDir, decodeURIComponent(folder));
   await installedView(dataDir); // prunes the record
   return { ok: true, orcaRunning: await isOrcaRunning() };
+});
+
+// ---- Orca Cloud (optional): nothing below is called unless the user opens that tab ----
+
+route('GET', /^\/api\/cloud\/status$/, async () => ({ ...(await cloud.status()), cloudUrl: CLOUD_URL }));
+
+route('POST', /^\/api\/cloud\/login$/, async (req) => {
+  const { email, password } = await body(req);
+  return cloud.signInWithPassword(email, password);
+});
+
+route('POST', /^\/api\/cloud\/oauth$/, async (req) => cloud.startOAuth((await body(req)).provider));
+
+route('POST', /^\/api\/cloud\/cancel$/, async () => { cloud.stopPending(); return cloud.status(); });
+
+route('POST', /^\/api\/cloud\/logout$/, async () => {
+  await cloud.signOut();
+  cloudPlugins = new Map();
+  return cloud.status();
+});
+
+route('GET', /^\/api\/cloud\/plugins$/, async () => {
+  const plugins = await cloud.listPlugins();
+  cloudPlugins = new Map(plugins.map((p) => [p.uuid.toLowerCase(), p]));
+  const { records } = await installedView((await settings()).dataDir);
+  return { plugins: plugins.map((p) => ({ ...p, installed: records[cloudRecordId(p.uuid)] || null })) };
+});
+
+route('POST', /^\/api\/cloud\/plugins\/([0-9a-fA-F-]{36})\/install$/, async (req, url, [, uuid]) => {
+  const { dataDir } = await settings();
+  const listed = cloudPlugins.get(uuid.toLowerCase());
+  const { fileName, data } = await cloud.downloadPlugin(uuid, listed?.name);
+  const id = cloudRecordId(uuid);
+  const records = await installRecords(dataDir);
+  const result = await installPackage({ dataDir, fileName, data, replacesFolder: records[id]?.folder });
+
+  records[id] = {
+    folder: result.folder, fileName, name: result.name, version: result.version || listed?.version || '',
+    ref: 'Orca Cloud', source: listed?.url || CLOUD_URL, sha256: crypto.createHash('sha256').update(data).digest('hex'),
+    verified: false, installedAt: new Date().toISOString(),
+  };
+  await saveInstallRecords(dataDir, records);
+  return { ok: true, installed: records[id], path: result.file, orcaRunning: await isOrcaRunning(), dependencies: result.dependencies || [] };
 });
 
 route('POST', /^\/api\/open-folder$/, async (req) => {
